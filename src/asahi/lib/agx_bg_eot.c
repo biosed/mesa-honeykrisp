@@ -208,9 +208,48 @@ agx_bg_eot_texture_descriptor_size(const struct agx_device *dev)
 }
 
 static struct agx_bg_eot_shader *
+agx_upload_and_cache_bg_eot_shader(struct agx_bg_eot_cache *cache,
+                                   const struct agx_shader_part *bin,
+                                   const struct agx_bg_eot_key *bg_eot_key)
+{
+   simple_mtx_lock(&cache->lock);
+   /* Another thread may have cached the shader while we compiled. */
+   struct hash_entry *ent = _mesa_hash_table_search(cache->ht, bg_eot_key);
+   struct agx_bg_eot_shader *res = ent ? ent->data : NULL;
+   if (!res) {
+      res = rzalloc(cache->ht, struct agx_bg_eot_shader);
+      if (res) {
+         res->info = bin->info;
+         bool ok;
+         if (agx_chip_native_agx3(cache->dev->chip) ||
+             agx_chip_g17_m5(cache->dev->chip) ||
+             cache->dev->chip == AGX_CHIP_G18G) {
+            ok = agx_g17p_upload_bg_eot(cache, bin, res);
+         } else {
+            res->ptr = agx_pool_upload_aligned_with_bo(
+               &cache->pool, bin->binary, bin->info.binary_size, 128,
+               &res->bo);
+            ok = res->ptr != 0;
+         }
+
+         if (ok) {
+            res->key = *bg_eot_key;
+            _mesa_hash_table_insert(cache->ht, &res->key, res);
+         } else {
+            ralloc_free(res);
+            res = NULL;
+         }
+      }
+   }
+   simple_mtx_unlock(&cache->lock);
+   return res;
+}
+
+static struct agx_bg_eot_shader *
 agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
                           struct agx_shader_key *key,
-                          struct agx_tilebuffer_layout *tib)
+                          struct agx_tilebuffer_layout *tib,
+                          const struct agx_bg_eot_key *bg_eot_key)
 {
    agx_nir_lower_texture(shader);
    agx_preprocess_nir(shader);
@@ -277,14 +316,12 @@ agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
       }
    }
 
-   struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
    struct agx_shader_part bin;
    if (!agx_compile_shader_nir(shader, key, &bin)) {
       mesa_loge("asahi: the %s shader did not compile for this chip",
                 shader->info.stage == MESA_SHADER_COMPUTE ? "end-of-tile"
                                                           : "background");
       ralloc_free(shader);
-      ralloc_free(res);
       return NULL;
    }
 
@@ -292,23 +329,11 @@ agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
        !agx_g17p_rt0_eot_text_supported(&bin)) {
       free(bin.binary);
       ralloc_free(shader);
-      ralloc_free(res);
       return NULL;
    }
 
-   res->info = bin.info;
-   if (agx_chip_native_agx3(cache->dev->chip) || agx_chip_g17_m5(cache->dev->chip) ||
-       cache->dev->chip == AGX_CHIP_G18G) {
-      if (!agx_g17p_upload_bg_eot(cache, &bin, res)) {
-         free(bin.binary);
-         ralloc_free(shader);
-         ralloc_free(res);
-         return NULL;
-      }
-   } else {
-      res->ptr = agx_pool_upload_aligned_with_bo(
-         &cache->pool, bin.binary, bin.info.binary_size, 128, &res->bo);
-   }
+   struct agx_bg_eot_shader *res =
+      agx_upload_and_cache_bg_eot_shader(cache, &bin, bg_eot_key);
    free(bin.binary);
    ralloc_free(shader);
 
@@ -385,14 +410,7 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
                .agx3_staging_halfs = 0,
             },
          };
-         struct agx_bg_eot_shader *res =
-            rzalloc(cache->ht, struct agx_bg_eot_shader);
-         if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
-            ralloc_free(res);
-            return NULL;
-         }
-         res->info = bin.info;
-         return res;
+         return agx_upload_and_cache_bg_eot_shader(cache, &bin, key);
       }
    }
 
@@ -529,7 +547,8 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
       mesa_logw("asahi: G18 4x background replaced by an empty one (diagnostic)");
    }
 
-   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, &key->tib);
+   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, &key->tib,
+                                    key);
 }
 
 static struct agx_bg_eot_shader *
@@ -565,7 +584,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          .no_preamble = true,
       };
       mesa_logw("asahi: G18 4x end-of-tile replaced by an empty one (diagnostic)");
-      return agx_compile_bg_eot_shader(cache, e.shader, &empty_key, NULL);
+      return agx_compile_bg_eot_shader(cache, e.shader, &empty_key, NULL, key);
    }
    if (g18g) {
       /* The compiler substitutes Apple's 78-byte native text for the G17G RT0
@@ -649,13 +668,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = agx3_m5_mrt_eot_staging_halfs(m5_stores),
          },
       };
-      struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
-         ralloc_free(res);
-         return NULL;
-      }
-      res->info = bin.info;
-      return res;
+      return agx_upload_and_cache_bg_eot_shader(cache, &bin, key);
    }
 
    const unsigned rgba8_mask = agx_g17p_rgba8_mrt_mask(&key->tib);
@@ -683,13 +696,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = native.staging_halfs,
          },
       };
-      struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res)) {
-         ralloc_free(res);
-         return NULL;
-      }
-      res->info = bin.info;
-      return res;
+      return agx_upload_and_cache_bg_eot_shader(cache, &bin, key);
    }
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -887,37 +894,26 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       agx_chip_native_agx3(cache->dev->chip) &&
       agx_g17p_classify_mrt(&key->tib) == AGX_G17P_MRT_R11G11B10;
 
-   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL);
+   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL, key);
 }
 
 struct agx_bg_eot_shader *
 agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
                       struct agx_bg_eot_key *key)
 {
+   simple_mtx_lock(&cache->lock);
    struct hash_entry *ent = _mesa_hash_table_search(cache->ht, key);
-   if (ent)
-      return ent->data;
-
-   struct agx_bg_eot_shader *ret = NULL;
-   bool has_store = false;
+   struct agx_bg_eot_shader *ret = ent ? ent->data : NULL;
+   simple_mtx_unlock(&cache->lock);
+   if (ret)
+      return ret;
 
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
-      if (key->op[rt] == AGX_EOT_STORE) {
-         has_store = true;
-         ret = agx_build_end_of_tile_shader(cache, key);
-         break;
-      }
+      if (key->op[rt] == AGX_EOT_STORE)
+         return agx_build_end_of_tile_shader(cache, key);
    }
 
-   if (!ret && !has_store)
-      ret = agx_build_background_shader(cache, key);
-
-   if (!ret)
-      return NULL;
-
-   ret->key = *key;
-   _mesa_hash_table_insert(cache->ht, &ret->key, ret);
-   return ret;
+   return agx_build_background_shader(cache, key);
 }
 
 DERIVE_HASH_TABLE(agx_bg_eot_key)
