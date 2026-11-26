@@ -286,3 +286,4 @@ bool agx_nir_lower_cmat_g13(struct nir_shader *s);
 bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool support_lod_bias,
                                                     bool lower_2d_robustness);
+bool agx_nir_shrink_memory_loads(struct nir_shader *nir);
