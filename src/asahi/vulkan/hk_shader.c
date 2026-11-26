@@ -6474,6 +6474,34 @@ hk_fs_sample_variant_store(struct hk_device *dev,
    blob_finish(&blob);
 }
 
+nir_shader *
+hk_deserialize_nested_nir(void *mem_ctx, const void *data, size_t size,
+                          mesa_shader_stage stage)
+{
+   struct blob_reader reader;
+   blob_reader_init(&reader, data, size);
+   nir_shader *nir = nir_deserialize(mem_ctx, &agx_nir_options, &reader);
+   if (nir && (reader.overrun || reader.current != reader.end ||
+               nir->info.stage != stage || !nir_shader_get_entrypoint(nir))) {
+      ralloc_free(nir);
+      return NULL;
+   }
+   return nir;
+}
+
+/* A source a shader cannot draw without (a sample-variant or twin source) is
+ * checked when the shader is imported: a binary that holds a bad one is
+ * refused, and a cache entry that does is compiled again. Optional programs
+ * are checked when first built, since they fall back when missing.
+ */
+static bool
+hk_nested_nir_valid(const void *data, size_t size, mesa_shader_stage stage)
+{
+   nir_shader *nir = hk_deserialize_nested_nir(NULL, data, size, stage);
+   ralloc_free(nir);
+   return nir != NULL;
+}
+
 VkResult
 hk_fs_build_sample_variant(struct hk_device *dev, struct hk_api_shader *obj,
                            unsigned samples)
@@ -6496,9 +6524,8 @@ hk_fs_build_sample_variant(struct hk_device *dev, struct hk_api_shader *obj,
          src->owned_mask |= BITFIELD_BIT(i);
          p_atomic_set(&src->ready_mask, src->ready_mask | BITFIELD_BIT(i));
       } else {
-         struct blob_reader reader;
-         blob_reader_init(&reader, src->nir, src->nir_size);
-         nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+         nir_shader *nir = hk_deserialize_nested_nir(
+            NULL, src->nir, src->nir_size, MESA_SHADER_FRAGMENT);
          if (nir) {
             src->owned_mask |= BITFIELD_BIT(i);
             result = hk_compile_fs_sample_variant(dev, NULL, nir, obj, samples);
@@ -7789,9 +7816,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                 const struct hk_border_source *src,
                 const struct agx_m5_mesh_varyings *mesh_fs)
 {
-   struct blob_reader reader;
-   blob_reader_init(&reader, src->nir, src->nir_size);
-   nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   nir_shader *nir =
+      hk_deserialize_nested_nir(NULL, src->nir, src->nir_size, obj->vk.stage);
    if (!nir)
       return NULL;
 
@@ -8371,11 +8397,15 @@ hk_fs_sample_source_deserialize(struct hk_api_shader *obj,
    src->static_set_mask = blob_read_uint8(blob);
    src->nir_size = blob_read_uint32(blob);
    const void *nir = blob_read_bytes(blob, src->nir_size);
-   src->nir = blob->overrun ? NULL : malloc(src->nir_size);
+   if (blob->overrun ||
+       !hk_nested_nir_valid(nir, src->nir_size, MESA_SHADER_FRAGMENT)) {
+      free(src);
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+   src->nir = malloc(src->nir_size);
    if (!src->nir) {
       free(src);
-      return blob->overrun ? VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT
-                           : VK_ERROR_OUT_OF_HOST_MEMORY;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    memcpy(src->nir, nir, src->nir_size);
    simple_mtx_init(&src->lock, mtx_plain);
@@ -8390,7 +8420,7 @@ hk_fs_sample_source_deserialize(struct hk_api_shader *obj,
 
 static VkResult
 hk_border_source_deserialize(struct hk_border_source **out,
-                             struct blob_reader *blob)
+                             struct blob_reader *blob, mesa_shader_stage stage)
 {
    struct hk_border_source *src = calloc(1, sizeof(*src));
    if (!src)
@@ -8406,11 +8436,14 @@ hk_border_source_deserialize(struct hk_border_source **out,
    src->static_set_mask = blob_read_uint8(blob);
    src->nir_size = blob_read_uint32(blob);
    const void *nir = blob_read_bytes(blob, src->nir_size);
-   src->nir = blob->overrun ? NULL : malloc(src->nir_size);
+   if (blob->overrun || !hk_nested_nir_valid(nir, src->nir_size, stage)) {
+      free(src);
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
+   src->nir = malloc(src->nir_size);
    if (!src->nir) {
       free(src);
-      return blob->overrun ? VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT
-                           : VK_ERROR_OUT_OF_HOST_MEMORY;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    memcpy(src->nir, nir, src->nir_size);
    simple_mtx_init(&src->lock, mtx_plain);
@@ -8536,7 +8569,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    }
 
    if (has_border_source) {
-      VkResult result = hk_border_source_deserialize(&obj->border_source, blob);
+      VkResult result =
+         hk_border_source_deserialize(&obj->border_source, blob, stage);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -8544,7 +8578,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    }
 
    if (has_mesh_source) {
-      VkResult result = hk_border_source_deserialize(&obj->mesh_source, blob);
+      VkResult result =
+         hk_border_source_deserialize(&obj->mesh_source, blob, stage);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
