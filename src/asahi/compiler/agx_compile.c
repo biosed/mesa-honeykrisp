@@ -16275,6 +16275,15 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       }
 
       NIR_PASS(_, nir, agx_nir_opt_licm, regs - 8);
+   } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+              nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
+              !key->is_helper) {
+      const unsigned threads = nir->info.workgroup_size_variable ? 1024 :
+         nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+         nir->info.workgroup_size[2];
+      if (threads)
+         NIR_PASS(_, nir, agx_nir_opt_licm_agx2_integer,
+                  agx_max_registers_for_occupancy(threads));
    }
 
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&

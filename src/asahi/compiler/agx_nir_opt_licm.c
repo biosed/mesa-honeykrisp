@@ -203,9 +203,75 @@ use_stays_in_loop(struct licm_estimate *est, nir_src *use, nir_loop *loop)
    return !user || !BITSET_TEST(est->invariant, user->index);
 }
 
+static bool
+block_is_direct_loop_body(const nir_block *block, const nir_loop *loop)
+{
+   return block->cf_node.parent == &loop->cf_node;
+}
+
+/* These instructions are safe to execute even when the loop exits before
+ * its first iteration. Keep conditional arithmetic in its original branch.
+ */
+static bool
+agx2_integer_invariant(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_intrinsic) {
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_subgroup_invocation:
+      case nir_intrinsic_load_subgroup_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_workgroup_id:
+         return true;
+      default:
+         return false;
+      }
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   switch (nir_instr_as_alu(instr)->op) {
+   case nir_op_mov:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_ishr:
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract:
+   case nir_op_bitfield_insert:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+   case nir_op_i2i16:
+   case nir_op_i2i32:
+   case nir_op_imadshl_agx:
+   case nir_op_extr_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+agx2_integer_licm_filter(nir_instr *instr, nir_loop *loop, bool dominates_exit)
+{
+   return block_is_direct_loop_body(instr->block, loop) &&
+          agx2_integer_invariant(instr);
+}
+
 /* Halves of hoisted results that instructions staying in the loop read */
 static unsigned
-loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop)
+loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop,
+                bool agx2_integer)
 {
    struct invariance inv = {est, loop};
    nir_block *exit = nir_loop_successor_block(loop);
@@ -214,12 +280,21 @@ loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop)
    memset(est->invariant, 0, BITSET_BYTES(ssa_alloc));
 
    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
-      if (!nir_block_dominates(block, exit))
+      if (agx2_integer ? !block_is_direct_loop_body(block, loop)
+                       : !nir_block_dominates(block, exit))
          continue;
 
       nir_foreach_instr(instr, block) {
          nir_def *def = nir_instr_def(instr);
-         if (def && instr_invariant(instr, &inv))
+         if (!def)
+            continue;
+         bool ok = agx2_integer
+                      ? (instr->type == nir_instr_type_load_const ||
+                         instr->type == nir_instr_type_undef ||
+                         (agx2_integer_invariant(instr) &&
+                          nir_foreach_src(instr, src_invariant, &inv)))
+                      : instr_invariant(instr, &inv);
+         if (ok)
             BITSET_SET(est->invariant, def->index);
       }
    }
@@ -244,14 +319,14 @@ loop_hoist_cost(struct licm_estimate *est, unsigned ssa_alloc, nir_loop *loop)
 
 static bool
 loops_fit(struct licm_estimate *est, unsigned ssa_alloc,
-          struct exec_list *list, unsigned budget)
+          struct exec_list *list, unsigned budget, bool agx2_integer)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       switch (node->type) {
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (!loops_fit(est, ssa_alloc, &nif->then_list, budget) ||
-             !loops_fit(est, ssa_alloc, &nif->else_list, budget))
+         if (!loops_fit(est, ssa_alloc, &nif->then_list, budget, agx2_integer) ||
+             !loops_fit(est, ssa_alloc, &nif->else_list, budget, agx2_integer))
             return false;
          break;
       }
@@ -259,12 +334,13 @@ loops_fit(struct licm_estimate *est, unsigned ssa_alloc,
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
          if (loop_hoists(loop)) {
-            unsigned cost = loop_hoist_cost(est, ssa_alloc, loop);
+            unsigned cost =
+               loop_hoist_cost(est, ssa_alloc, loop, agx2_integer);
             if (cost && loop_peak(est, loop) + cost > budget)
                return false;
          }
 
-         if (!loops_fit(est, ssa_alloc, &loop->body, budget))
+         if (!loops_fit(est, ssa_alloc, &loop->body, budget, agx2_integer))
             return false;
          break;
       }
@@ -277,12 +353,9 @@ loops_fit(struct licm_estimate *est, unsigned ssa_alloc,
    return true;
 }
 
-/*
- * Run nir_opt_licm if no loop's estimated register demand would exceed budget
- * halves with the invariants hoisted.
- */
-bool
-agx_nir_opt_licm(nir_shader *shader, unsigned budget)
+static bool
+licm_with_filter(nir_shader *shader, unsigned budget, bool agx2_integer,
+                 nir_opt_licm_filter_cb filter)
 {
    nir_foreach_function_impl(impl, shader) {
       nir_metadata_require(impl, nir_metadata_block_index |
@@ -302,12 +375,29 @@ agx_nir_opt_licm(nir_shader *shader, unsigned budget)
             nir_foreach_def(instr, record_halves, &est);
       }
 
-      bool fits = loops_fit(&est, impl->ssa_alloc, &impl->body, budget);
+      bool fits =
+         loops_fit(&est, impl->ssa_alloc, &impl->body, budget, agx2_integer);
       ralloc_free(mem_ctx);
 
       if (!fits)
          return false;
    }
 
-   return nir_opt_licm(shader, NULL);
+   return nir_opt_licm(shader, filter);
+}
+
+/*
+ * Run nir_opt_licm if no loop's estimated register demand would exceed budget
+ * halves with the invariants hoisted.
+ */
+bool
+agx_nir_opt_licm(nir_shader *shader, unsigned budget)
+{
+   return licm_with_filter(shader, budget, false, NULL);
+}
+
+bool
+agx_nir_opt_licm_agx2_integer(nir_shader *shader, unsigned budget)
+{
+   return licm_with_filter(shader, budget, true, agx2_integer_licm_filter);
 }
