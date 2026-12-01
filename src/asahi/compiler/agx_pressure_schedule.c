@@ -1059,6 +1059,21 @@ ilp_block_samples(const agx_context *ctx, const agx_block *block)
    return samples;
 }
 
+static bool
+ilp_agx2_shadow_block(const agx_context *ctx, const agx_block *block)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
+      return false;
+
+   unsigned compares = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->shadow &&
+          ++compares >= AGX_ILP_FS_MIN_SAMPLES)
+         return true;
+   }
+   return false;
+}
+
 /* Register halves the block's sample results occupy together. */
 static unsigned
 ilp_block_sample_halves(const agx_context *ctx, const agx_block *block)
@@ -1216,6 +1231,42 @@ ilp_block_peak(agx_context *ctx, agx_block *block, const uint8_t *size16,
    return out + peak;
 }
 
+static signed
+agx_ilp_agx2_shadow_cap(agx_context *ctx, uint8_t **size16_out, void *memctx)
+{
+   uint8_t *size16 = *size16_out;
+   if (!size16) {
+      size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
+      if (!size16)
+         return 0;
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_dest(I, d)
+            size16[I->dest[d].value] = agx_index_size_16(I->dest[d]);
+      }
+      *size16_out = size16;
+   }
+
+   signed program_peak = 0;
+   agx_foreach_block(ctx, block)
+      program_peak = MAX2(program_peak,
+                          ilp_block_peak(ctx, block, size16, memctx));
+
+   /* AGX2 fragments may issue independent depth comparisons together while the
+    * enlarged live range still fits the full-occupancy register budget. */
+   const int max_halves = agx_max_registers_for_occupancy(1024);
+   if (program_peak < 0 ||
+       program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > max_halves)
+      return 0;
+
+   const int step_top =
+      agx_occupancy_for_register_count(program_peak).max_registers;
+   const int bound = MIN2(step_top, max_halves);
+   if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > bound)
+      return 0;
+
+   return bound - AGX_ILP_M5_OCCUPANCY_MARGIN;
+}
+
 void
 agx_ilp_schedule(agx_context *ctx)
 {
@@ -1226,6 +1277,8 @@ agx_ilp_schedule(agx_context *ctx)
    struct sched_dag_state dag_state = {0};
 
    bool native_uniforms = false;
+   bool agx2_shadow_cap_ready = false;
+   signed agx2_shadow_cap = 0;
    agx_foreach_instr_global(ctx, I) {
       native_uniforms |= native_uniform_write(I);
    }
@@ -1446,6 +1499,16 @@ agx_ilp_schedule(agx_context *ctx)
          if (m5_fragment) {
             const signed peak = ilp_block_peak(ctx, block, size16, memctx);
             slack = MAX2(slack, m5_occupancy_cap - peak);
+         } else if (ilp_agx2_shadow_block(ctx, block)) {
+            if (!agx2_shadow_cap_ready) {
+               agx2_shadow_cap =
+                  agx_ilp_agx2_shadow_cap(ctx, &size16, memctx);
+               agx2_shadow_cap_ready = true;
+            }
+            if (size16) {
+               const signed peak = ilp_block_peak(ctx, block, size16, memctx);
+               slack = MAX2(slack, agx2_shadow_cap - peak);
+            }
          }
          ilp_schedule_block(ctx, block, memctx, native_uniforms, alu_latency,
                             16 * alu_latency, slack, 0, false,

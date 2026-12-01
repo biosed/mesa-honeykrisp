@@ -109,6 +109,73 @@ loads_before_first_write(agx_block *block)
    return loads;
 }
 
+static unsigned
+emit_agx2_frag_samples_and_count(unsigned prefix_live_32, bool shadow)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
+   s.key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   s.key.dev.chip = AGX_CHIP_G13X;
+
+   agx_builder *b = s.b;
+   if (prefix_live_32 > 0) {
+      agx_index held[96];
+      assert(prefix_live_32 <= 96);
+      for (unsigned i = 0; i < prefix_live_32; ++i)
+         held[i] = agx_mov_imm(b, 32, 1000 + i);
+      agx_index psum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < prefix_live_32; ++i)
+         psum = agx_iadd(b, psum, held[i], 0);
+      agx_unit_test(b, psum);
+
+      agx_block *samp_blk = agx_test_block(b->shader);
+      agx_block_add_successor(s.body, samp_blk);
+      s.body = samp_blk;
+   }
+
+   b->cursor = agx_after_block(s.body);
+   agx_index uv = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index acc = agx_mov_imm(b, 32, 0);
+
+   for (unsigned i = 0; i < 5; ++i) {
+      agx_index c1 = agx_mov_imm(b, 32, i + 1);
+      agx_index c2 = agx_mov_imm(b, 32, i + 2);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *c = agx_collect_to(b, coords, 3);
+      c->src[0] = uv;
+      c->src[1] = c1;
+      c->src[2] = c2;
+
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(
+         b, texel, coords, agx_immediate(0), agx_immediate(0),
+         agx_immediate(i), agx_immediate(0),
+         shadow ? agx_uniform(0, AGX_SIZE_32) : agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_AUTO_LOD, shadow ? 1 : 0xf, false, shadow, false,
+         AGX_GATHER_NONE, false);
+
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned k = 0; k < 4; ++k) {
+         agx_index ch = agx_temp(b->shader, AGX_SIZE_32);
+         sp->dest[k] = ch;
+         acc = agx_fadd(b, acc, ch);
+      }
+   }
+   agx_unit_test(b, acc);
+   agx_validate(b->shader, "agx2 fragment shadow schedule test");
+
+   agx_ilp_schedule(b->shader);
+
+   unsigned samples_before_fadd = 0;
+   agx_foreach_instr_in_block(s.body, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         break;
+      samples_before_fadd += (I->op == AGX_OPCODE_TEXTURE_SAMPLE);
+   }
+   ralloc_free(s.mem);
+   return samples_before_fadd;
+}
+
 } /* namespace */
 
 TEST(M5CopySchedule, VertexReadsIssueAheadOfWrites)
@@ -172,4 +239,12 @@ TEST(M5CopySchedule, OtherGenerationsUnchanged)
    EXPECT_EQ(loads_before_first_write(s.body), 1u);
    EXPECT_EQ(max_reads_in_flight(s.body, &first_write), 1u);
    ralloc_free(s.mem);
+}
+
+TEST(M5CopySchedule, AGX2FragmentHoistsWithinFullOccupancy)
+{
+   for (unsigned live : {0u, 64u}) {
+      EXPECT_EQ(emit_agx2_frag_samples_and_count(live, true), live ? 1u : 5u);
+   }
+   EXPECT_EQ(emit_agx2_frag_samples_and_count(0, false), 1u);
 }
