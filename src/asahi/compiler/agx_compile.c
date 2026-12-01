@@ -16344,6 +16344,33 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+       nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
+       !key->secondary && nir->info.shared_size &&
+       !(agx_compiler_debug & AGX_DBG_NOLOCALFOLD)) {
+      /* Take aligned constant displacements out of AGX2 shared addresses
+       * while loop structure is still visible, so stencil taps such as
+       * (row + C) + col share one narrowed base that LICM can hoist. The
+       * displacement rides in the lload/lstore index immediate. */
+      bool folded = false;
+      NIR_PASS(folded, nir, agx_nir_opt_g13x_shared_offsets);
+      if (folded) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         if (!key->is_helper) {
+            const unsigned threads =
+               nir->info.workgroup_size_variable
+                  ? 1024
+                  : nir->info.workgroup_size[0] *
+                       nir->info.workgroup_size[1] *
+                       nir->info.workgroup_size[2];
+            if (threads)
+               NIR_PASS(_, nir, agx_nir_opt_licm_agx2_integer,
+                        agx_max_registers_for_occupancy(threads));
+         }
+      }
+   }
+
    if (key->dev.g13 && !(agx_compiler_debug & AGX_DBG_NOLOCALFOLD)) {
       NIR_PASS(_, nir, agx_fold_shared_offsets);
       NIR_PASS(_, nir, nir_opt_dce);
